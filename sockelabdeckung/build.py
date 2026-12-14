@@ -125,7 +125,8 @@ def tm(b): me=b.to_mesh(); return trimesh.Trimesh(np.array(me.vert_properties)[:
 tm(body).export('gesamt_vorschau.stl')
 out={}
 for n,b in parts.items():
-    m=tm(b); print(n,'dicht',m.is_watertight,'Körper',len(m.split(only_watertight=False)),'Größe',(m.bounds[1]-m.bounds[0]).round(1).tolist(),'cm3',round(m.volume/1000,1))
+    m=tm(b); m.apply_transform(np.diag([-1.0,1,1,1])); m.fix_normals()   # spiegeln: Sichtseite liegt unten auf dem Bett
+    print(n,'dicht',m.is_watertight,'Körper',len(m.split(only_watertight=False)),'Größe',(m.bounds[1]-m.bounds[0]).round(1).tolist(),'cm3',round(m.volume/1000,1))
     m.apply_translation(-m.bounds[0]); out[n]=m
     mm=m.copy(); mm.apply_translation([128-mm.bounds[:,0].mean(),128-mm.bounds[:,1].mean(),0]); mm.export(f'sockelabdeckung_{n}.stl')
 L,R=out['links'].copy(),out['rechts'].copy(); L.apply_translation([0,R.bounds[1,1]+8,0])
