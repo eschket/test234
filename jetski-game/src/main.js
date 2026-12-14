@@ -10,6 +10,32 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { Wakes } from './wake.js';
+
+// Radiale Bewegungsunschaerfe + leichte Farbsaeume + Vignette, nur am Bildrand
+const SpeedShader = {
+  uniforms: { tDiffuse: { value: null }, uStrength: { value: 0 }, uAberr: { value: 0 }, uVig: { value: 0 }, uCenter: { value: new THREE.Vector2(0.5, 0.42) } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float uStrength, uAberr, uVig; uniform vec2 uCenter; varying vec2 vUv;
+    void main() {
+      vec2 d = vUv - uCenter;
+      float m = smoothstep(0.16, 0.9, length(d * vec2(1.5, 1.0)));
+      vec2 dir = d * uStrength * m;
+      vec3 c = vec3(0.0);
+      for (int i = 0; i < 6; i++) {
+        vec2 o = dir * (float(i) / 5.0);
+        c.r += texture2D(tDiffuse, vUv - o * (1.0 + uAberr * m)).r;
+        c.g += texture2D(tDiffuse, vUv - o).g;
+        c.b += texture2D(tDiffuse, vUv - o * (1.0 - uAberr * m)).b;
+      }
+      c /= 6.0;
+      c *= 1.0 - uVig * m;
+      gl_FragColor = vec4(c, 1.0);
+    }`,
+};
+let speedPass = null;
 
 const $ = (id) => document.getElementById(id);
 const POWERUPS = {
@@ -53,6 +79,9 @@ function applyGfx() {
       bloomPass = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.22, 0.35, 2.2);
       composer.addPass(renderPass);
       composer.addPass(bloomPass);
+      speedPass = new ShaderPass(SpeedShader);
+      speedPass.enabled = false;
+      composer.addPass(speedPass);
       composer.addPass(new OutputPass());
     }
     composer.setPixelRatio(renderer.getPixelRatio());
@@ -213,6 +242,7 @@ async function loadLevel(i) {
     S.racers.push(r);
   }
   S.player = S.racers[0];
+  S.wakes = new Wakes(scene, S.racers, level.spray || '#ffffff', level.wakeBright ?? 1);
   resetRace();
   $('loading').classList.add('hidden');
 }
@@ -249,6 +279,7 @@ function resetRace() {
     r.aiItemDelay = 0;
   });
   S.boxes.forEach((b) => { b.active = true; b.mesh.visible = true; });
+  if (S.wakes) S.wakes.clear();
   S.raceTime = 0;
   S.finishOrder = [];
   S.resultTimer = -1;
@@ -563,7 +594,7 @@ function emitSpray(r, dt) {
   if (dist > 160) return;
   _f.set(Math.cos(r.yaw), 0, Math.sin(r.yaw));
   const rate = Math.min(1, sp / 30) * (dist > 60 ? 0.4 : 1);
-  const n = Math.floor(rate * 4 + Math.random());
+  const n = Math.floor(rate * (r.isPlayer ? 6 : 4) + Math.random());
   for (let k = 0; k < n; k++) {
     // Heckfontaene (Jet-Strahl)
     S.particles.emit(r.pos.x - _f.x * 1.8 + (Math.random() - 0.5) * 0.4, r.pos.y + 0.1, r.pos.z - _f.z * 1.8 + (Math.random() - 0.5) * 0.4,
@@ -577,7 +608,7 @@ function emitSpray(r, dt) {
     }
   }
   // Kielwasser (Schaum)
-  if (Math.random() < rate * 0.9 * 60 * dt) {
+  if (Math.random() < rate * 0.3 * 60 * dt) {
     S.particles.emit(r.pos.x - _f.x * 1.6, 0, r.pos.z - _f.z * 1.6, -_f.z * (Math.random() - 0.5) * 2, 0, _f.x * (Math.random() - 0.5) * 2, 3, 0.8, 1, 0.9);
   }
 }
@@ -611,7 +642,11 @@ function updateCamera(dt) {
   dy = Math.atan2(Math.sin(dy), Math.cos(dy));
   S.camYaw += dy * Math.min(1, dt * (p.airborne ? 2 : 4.5));
   const sp = p.speed;
-  const back = 7.5 + sp * 0.07;
+  const boost = p.boosting || p.turbo > 0;
+  if (boost && !S.wasBoost) { S.kick = 1; S.shake = Math.max(S.shake, 0.1); }
+  S.wasBoost = boost;
+  S.kick = Math.max(0, (S.kick || 0) - dt * 2.2);
+  const back = 7.5 + sp * 0.07 + (boost ? 1.4 : 0);
   const wh = S.ocean.height(p.pos.x, p.pos.z);
   const baseY = Math.max(p.pos.y, wh) + 2.8 + sp * 0.015;
   _desired.set(p.pos.x - Math.cos(S.camYaw) * back, baseY, p.pos.z - Math.sin(S.camYaw) * back);
@@ -624,12 +659,61 @@ function updateCamera(dt) {
     camera.position.y += (Math.random() - 0.5) * S.shake;
     S.shake = Math.max(0, S.shake - dt * 1.5);
   }
+  // feines Vibrieren, wird mit dem Tempo staerker
+  const sk = Math.min(1, sp / 35) * (S.fxK > 0.4 ? 1.4 : 1);
+  camera.position.y += Math.sin(S.time * 41) * 0.012 * sk + Math.sin(S.time * 23.7) * 0.01 * sk;
+  camera.position.x += Math.sin(S.time * 31.3) * 0.008 * sk;
   _look.set(p.pos.x + Math.cos(S.camYaw) * 6, p.pos.y + 1.2, p.pos.z + Math.sin(S.camYaw) * 6);
   camera.lookAt(_look);
-  const boost = p.boosting || p.turbo > 0;
-  const fov = 60 + Math.min(14, sp * 0.3) + (boost ? 8 : 0);
+  // Kurvenlage: Kamera neigt sich in die Kurve
+  const rollT = -p.steer * 0.055 * Math.min(1, sp / 25);
+  S.camRoll = (S.camRoll || 0) + (rollT - (S.camRoll || 0)) * Math.min(1, dt * 4);
+  camera.rotateZ(S.camRoll);
+  const fov = 60 + Math.min(16, sp * 0.34) + (boost ? 7 : 0) + S.kick * 11;
   camera.fov += (fov - camera.fov) * Math.min(1, dt * 3);
   camera.updateProjectionMatrix();
+}
+
+// ---------- Geschwindigkeits-Effekte ----------
+const fxCanvas = $('speedfx');
+const fxCtx = fxCanvas.getContext('2d');
+function sizeFx() { fxCanvas.width = Math.max(2, Math.round(window.innerWidth / 2)); fxCanvas.height = Math.max(2, Math.round(window.innerHeight / 2)); }
+sizeFx();
+window.addEventListener('resize', sizeFx);
+const mkStreak = (init) => ({ a: Math.random() * Math.PI * 2, r: init ? Math.random() : 0.15 + Math.random() * 0.15, len: 0.1 + Math.random() * 0.2, spd: 0.8 + Math.random() * 1.1, w: 0.7 + Math.random() * 1.7, al: 0.4 + Math.random() * 0.6 });
+const streaks = Array.from({ length: 48 }, () => mkStreak(true));
+function updateSpeedFx(dt) {
+  const p = S.player;
+  const racing = S.mode === 'race' || S.mode === 'finished';
+  const boost = p.boosting || p.turbo > 0;
+  if (S.noFx) S.fxK = 0;
+  const target = S.noFx ? 0 : racing && !p.airborne ? Math.min(1, Math.max(0, (p.speed - 15) / 22) * 0.85 + (boost ? 0.45 : 0)) : racing ? S.fxK * 0.97 : 0;
+  S.fxK = (S.fxK || 0) + (target - (S.fxK || 0)) * Math.min(1, dt * 3);
+  const k = S.fxK;
+  if (speedPass) {
+    speedPass.enabled = k > 0.02;
+    speedPass.uniforms.uStrength.value = k * 0.16;
+    speedPass.uniforms.uAberr.value = k * 0.05 + S.kick * 0.04;
+    speedPass.uniforms.uVig.value = k * 0.28;
+  }
+  const W = fxCanvas.width, H = fxCanvas.height;
+  fxCtx.clearRect(0, 0, W, H);
+  if (k < 0.04) return;
+  const cx = W * 0.5, cy = H * 0.44, R = Math.hypot(W, H) * 0.5;
+  fxCtx.lineCap = 'round';
+  for (const s of streaks) {
+    s.r += dt * s.spd * (0.5 + k * 1.7);
+    if (s.r > 1.1) Object.assign(s, mkStreak(false));
+    const fade = Math.min(1, Math.max(0, (s.r - 0.28) / 0.3));
+    if (fade <= 0) continue;
+    const r0 = s.r * R, r1 = (s.r + s.len * (0.4 + k)) * R;
+    fxCtx.strokeStyle = 'rgba(255,255,255,' + (k * 0.4 * s.al * fade).toFixed(3) + ')';
+    fxCtx.lineWidth = s.w * (W / 800);
+    fxCtx.beginPath();
+    fxCtx.moveTo(cx + Math.cos(s.a) * r0, cy + Math.sin(s.a) * r0 * 0.85);
+    fxCtx.lineTo(cx + Math.cos(s.a) * r1, cy + Math.sin(s.a) * r1 * 0.85);
+    fxCtx.stroke();
+  }
 }
 
 // ---------- HUD ----------
@@ -893,6 +977,7 @@ function step(dt) {
   }
   S.particles.update(dt, S.ocean);
   S.shock.update(dt);
+  S.wakes.update(dt, S.ocean, S.time);
 }
 
 const _m = new THREE.Matrix4();
@@ -902,6 +987,7 @@ const _p = new THREE.Vector3();
 function stepVisual(dt) {
   for (const r of S.racers) r.syncVisual(S.ocean, S.time);
   updateCamera(dt);
+  updateSpeedFx(dt);
   S.sky.position.copy(camera.position);
   // Bojen schaukeln
   S.world.buoys.forEach((b, i) => {
@@ -951,7 +1037,7 @@ function stepVisual(dt) {
     updateHud(dt);
     const p = S.player;
     sound.engine(p.speed, Math.max(0, p.throttle), p.airborne, p.boosting || p.turbo > 0);
-    sound.wind(S.level.rain ? 0.12 : 0.02);
+    sound.wind((S.level.rain ? 0.08 : 0.0) + Math.min(0.22, p.speed * 0.0065));
   }
 }
 
