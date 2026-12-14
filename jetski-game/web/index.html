@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Jetski Racer</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #fff; touch-action: none; }
+  canvas#gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .hidden { display: none !important; }
+  .overlay { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+
+  /* ---------- Menü ---------- */
+  #menu { background: linear-gradient(180deg, rgba(0,20,40,0.15) 0%, rgba(0,10,25,0.75) 100%); justify-content: flex-start; padding: 2.5vh 3vw; }
+  .logo { font-size: clamp(30px, 7vh, 64px); font-weight: 900; font-style: italic; letter-spacing: 2px; margin: 0;
+    background: linear-gradient(180deg, #fff 30%, #7fe7ff 60%, #0aa3ff 100%); -webkit-background-clip: text; background-clip: text; color: transparent;
+    filter: drop-shadow(0 4px 0 #003a66) drop-shadow(0 8px 18px rgba(0,0,0,0.5)); }
+  .logo span { background: linear-gradient(180deg, #fff 30%, #ffd60a 60%, #ff6a00 100%); -webkit-background-clip: text; background-clip: text; }
+  .sub { opacity: 0.85; margin: 0.4vh 0 1.8vh; font-size: clamp(11px, 2.2vh, 16px); letter-spacing: 3px; text-transform: uppercase; }
+  #levels { display: flex; gap: 1.6vw; justify-content: center; flex-wrap: nowrap; width: 100%; }
+  .card { position: relative; width: min(22vw, 250px); border-radius: 16px; overflow: hidden; background: #0d2236; border: 3px solid rgba(255,255,255,0.15);
+    box-shadow: 0 10px 30px rgba(0,0,0,0.45); transition: transform 0.15s, border-color 0.15s; cursor: pointer; }
+  .card.sel { border-color: #ffd60a; transform: translateY(-4px) scale(1.03); }
+  .card .thumb { height: min(20vh, 140px); background-size: cover; background-position: center; }
+  .card .info { padding: 1vh 0.9vw 1.2vh; }
+  .card h3 { margin: 0; font-size: clamp(12px, 2.4vh, 18px); }
+  .card p { margin: 0.4vh 0 0; font-size: clamp(9px, 1.7vh, 12px); opacity: 0.8; line-height: 1.3; min-height: 2.6em; }
+  .card .meta { display: flex; justify-content: space-between; margin-top: 0.6vh; font-size: clamp(9px, 1.7vh, 12px); }
+  .stars { color: #ffd60a; letter-spacing: 1px; }
+  .card .lock { position: absolute; inset: 0; background: rgba(0,0,0,0.65); display: flex; align-items: center; justify-content: center; flex-direction: column; font-size: clamp(10px, 2vh, 14px); }
+  .card .lock b { font-size: 34px; }
+  .row { display: flex; gap: 12px; margin-top: 2.2vh; flex-wrap: wrap; justify-content: center; }
+  .btn { border: none; border-radius: 999px; padding: 1.6vh 4vw; font-size: clamp(14px, 2.8vh, 22px); font-weight: 800; color: #fff; cursor: pointer;
+    background: linear-gradient(180deg, #ff9f0a, #ff3b30); box-shadow: 0 5px 0 #a31a12, 0 10px 20px rgba(0,0,0,0.4); text-transform: uppercase; letter-spacing: 1px; }
+  .btn:active { transform: translateY(3px); box-shadow: 0 2px 0 #a31a12; }
+  .btn.alt { background: linear-gradient(180deg, #37b4ff, #0a63d6); box-shadow: 0 5px 0 #063f8a, 0 10px 20px rgba(0,0,0,0.4); }
+  .btn.small { padding: 1vh 2.2vw; font-size: clamp(11px, 2vh, 15px); }
+  .settings { display: flex; gap: 10px; margin-top: 1.6vh; flex-wrap: wrap; justify-content: center; }
+  .toggle { background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.25); color: #fff; border-radius: 999px; padding: 0.8vh 1.6vw; font-size: clamp(10px, 1.9vh, 14px); cursor: pointer; }
+  .help { margin-top: 1.4vh; font-size: clamp(9px, 1.7vh, 12px); opacity: 0.75; text-align: center; max-width: 80vw; line-height: 1.5; }
+
+  /* ---------- HUD ---------- */
+  #hud { position: fixed; inset: 0; pointer-events: none; }
+  .panel { position: absolute; background: linear-gradient(180deg, rgba(0,0,0,0.45), rgba(0,0,0,0.25)); border-radius: 14px; padding: 6px 14px; backdrop-filter: blur(4px); }
+  #hPos { top: 12px; left: 14px; font-weight: 900; font-style: italic; font-size: 44px; line-height: 1; text-shadow: 0 3px 0 rgba(0,0,0,0.4); }
+  #hPos small { font-size: 18px; opacity: 0.8; }
+  #hLap { top: 70px; left: 14px; font-size: 15px; font-weight: 700; }
+  #hTime { top: 102px; left: 14px; font-size: 13px; opacity: 0.9; font-variant-numeric: tabular-nums; }
+  #hScore { top: 12px; left: 50%; transform: translateX(-50%); font-size: 22px; font-weight: 900; font-variant-numeric: tabular-nums; }
+  #hScore small { font-size: 12px; opacity: 0.7; font-weight: 600; }
+  #hSpeed { bottom: 16px; left: 50%; transform: translateX(-50%); text-align: center; min-width: 170px; }
+  #hSpeed b { font-size: 34px; font-style: italic; font-variant-numeric: tabular-nums; }
+  #boostWrap { margin-top: 4px; height: 10px; border-radius: 6px; background: rgba(255,255,255,0.15); overflow: hidden; }
+  #boostBar { height: 100%; width: 30%; background: linear-gradient(90deg, #00e0ff, #ff2bd6); transition: width 0.1s; }
+  #minimap { position: absolute; top: 12px; right: 14px; width: 150px; height: 150px; border-radius: 14px; background: rgba(0,0,0,0.3); }
+  #hItem { top: 172px; right: 14px; width: 64px; height: 64px; display: flex; align-items: center; justify-content: center; font-size: 34px; padding: 0; border: 2px solid rgba(255,255,255,0.3); }
+  #toast { position: absolute; top: 24%; left: 50%; transform: translateX(-50%); text-align: center; font-weight: 900; font-style: italic; font-size: 34px;
+    text-shadow: 0 3px 0 rgba(0,0,0,0.5), 0 0 20px rgba(255,200,0,0.5); transition: opacity 0.3s; white-space: nowrap; }
+  #toast small { display: block; font-size: 18px; color: #ffd60a; }
+  #countdown { position: absolute; top: 35%; left: 50%; transform: translate(-50%, -50%); font-size: 120px; font-weight: 900; font-style: italic; text-shadow: 0 6px 0 rgba(0,0,0,0.4); }
+  #warn { position: absolute; top: 46%; left: 50%; transform: translateX(-50%); background: rgba(255,59,48,0.85); padding: 8px 18px; border-radius: 10px; font-weight: 800; }
+
+  /* ---------- Touch-Steuerung ---------- */
+  #controls { position: fixed; inset: 0; pointer-events: none; }
+  .tbtn { position: absolute; pointer-events: auto; border-radius: 50%; background: rgba(255,255,255,0.16); border: 2px solid rgba(255,255,255,0.35);
+    display: flex; align-items: center; justify-content: center; font-weight: 900; color: #fff; font-size: 15px; backdrop-filter: blur(3px); text-align: center; line-height: 1.05; }
+  .tbtn.on { background: rgba(255,214,10,0.45); border-color: #ffd60a; transform: scale(0.94); }
+  .tbtn.ready { background: rgba(255,45,85,0.55); border-color: #fff; box-shadow: 0 0 18px rgba(255,45,85,0.8); }
+  #bLeft { left: 3vw; bottom: 5vh; width: 18vh; height: 18vh; font-size: 7vh; }
+  #bRight { left: calc(3vw + 20vh); bottom: 5vh; width: 18vh; height: 18vh; font-size: 7vh; }
+  #bBoost { right: 3vw; bottom: 5vh; width: 19vh; height: 19vh; font-size: 2.6vh; }
+  #bItem { right: calc(3vw + 21vh); bottom: 4vh; width: 13vh; height: 13vh; font-size: 2.2vh; }
+  #bBrake { right: calc(3vw + 21vh); bottom: 19vh; width: 10vh; height: 10vh; font-size: 1.8vh; }
+  #bFlip { right: 3vw; bottom: 27vh; width: 12vh; height: 12vh; font-size: 1.9vh; }
+  #bSpin { right: calc(3vw + 13vh); bottom: 33vh; width: 12vh; height: 12vh; font-size: 1.9vh; }
+  #bRoll { right: calc(3vw + 26vh); bottom: 33vh; width: 12vh; height: 12vh; font-size: 1.9vh; }
+  #bPause { top: 172px; left: 14px; width: 46px; height: 46px; border-radius: 12px; font-size: 18px; }
+  .tilt #bLeft, .tilt #bRight { display: none; }
+
+  /* ---------- Ergebnis / Pause ---------- */
+  .modal { background: rgba(0,10,25,0.7); backdrop-filter: blur(6px); }
+  .box { background: linear-gradient(180deg, #10304d, #081a2c); border-radius: 20px; padding: 3vh 3vw; min-width: min(560px, 90vw); box-shadow: 0 20px 60px rgba(0,0,0,0.6); border: 1px solid rgba(255,255,255,0.15); max-height: 92vh; overflow: auto; }
+  .box h2 { margin: 0 0 1.2vh; font-size: clamp(20px, 5vh, 40px); font-style: italic; text-align: center; }
+  table { width: 100%; border-collapse: collapse; font-size: clamp(11px, 2.3vh, 16px); }
+  td { padding: 0.6vh 0.6vw; border-bottom: 1px solid rgba(255,255,255,0.08); }
+  tr.me td { color: #ffd60a; font-weight: 800; }
+  .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  .breakdown { display: flex; justify-content: space-around; margin-top: 1.6vh; text-align: center; font-size: clamp(10px, 2vh, 14px); }
+  .breakdown b { display: block; font-size: clamp(16px, 3.4vh, 26px); }
+  #loading { background: #04121f; z-index: 50; font-size: 20px; letter-spacing: 2px; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div id="loading" class="overlay">LADE …</div>
+
+<div id="menu" class="overlay hidden">
+  <h1 class="logo">JETSKI <span>RACER</span></h1>
+  <div class="sub">Wellen · Tricks · Power-ups</div>
+  <div id="levels"></div>
+  <div class="row">
+    <button class="btn" id="startBtn">Rennen starten</button>
+  </div>
+  <div class="settings">
+    <button class="toggle" id="tCtrl">Steuerung: Tasten</button>
+    <button class="toggle" id="tGfx">Grafik: Hoch</button>
+    <button class="toggle" id="tSnd">Ton: An</button>
+  </div>
+  <div class="help">Vollgas ist automatisch · ◀ ▶ lenken · Rampen &amp; Wellen für Sprünge · In der Luft FLIP / SPIN / ROLLE drücken und vor der Landung fertig werden · Tricks füllen den BOOST · ? -Kisten geben Turbo, Schild, Schockwelle oder Mega-Sprung</div>
+</div>
+
+<div id="hud" class="hidden">
+  <div class="panel" id="hPos">1<small>/5</small></div>
+  <div class="panel" id="hLap">Runde 1/3</div>
+  <div class="panel" id="hTime">0:00.0</div>
+  <div class="panel" id="hScore">0 <small>PUNKTE</small></div>
+  <div class="panel" id="hSpeed"><b id="spd">0</b> km/h<div id="boostWrap"><div id="boostBar"></div></div></div>
+  <canvas id="minimap" width="300" height="300"></canvas>
+  <div class="panel" id="hItem"></div>
+  <div id="toast"></div>
+  <div id="countdown"></div>
+  <div id="warn" class="hidden">Zurück zur Strecke!</div>
+</div>
+
+<div id="controls" class="hidden">
+  <div class="tbtn" id="bLeft">◀</div>
+  <div class="tbtn" id="bRight">▶</div>
+  <div class="tbtn" id="bBoost">BOOST</div>
+  <div class="tbtn" id="bItem">ITEM</div>
+  <div class="tbtn" id="bBrake">BREMSE</div>
+  <div class="tbtn" id="bFlip">FLIP</div>
+  <div class="tbtn" id="bSpin">SPIN</div>
+  <div class="tbtn" id="bRoll">ROLLE</div>
+  <div class="tbtn" id="bPause">❚❚</div>
+</div>
+
+<div id="pause" class="overlay modal hidden">
+  <div class="box" style="text-align:center">
+    <h2>Pause</h2>
+    <div class="row">
+      <button class="btn" id="resumeBtn">Weiter</button>
+      <button class="btn alt" id="restartBtn">Neustart</button>
+      <button class="btn alt" id="quitBtn">Menü</button>
+    </div>
+  </div>
+</div>
+
+<div id="results" class="overlay modal hidden">
+  <div class="box">
+    <h2 id="resTitle">Ziel!</h2>
+    <table id="resTable"></table>
+    <div class="breakdown" id="resBreak"></div>
+    <div class="row">
+      <button class="btn" id="nextBtn">Nächstes Level</button>
+      <button class="btn alt" id="againBtn">Nochmal</button>
+      <button class="btn alt" id="menuBtn">Menü</button>
+    </div>
+  </div>
+</div>
+
+<script src="game.js"></script>
+</body>
+</html>
