@@ -4,9 +4,21 @@ import * as THREE from 'three';
 // Dieselbe Funktion wird im Shader (Optik) und in JS (Physik) benutzt.
 export const G = 9.81;
 const MAX_WAVES = 5;
+const MAX_ISLANDS = 24;
+
+// Himmelsbild = obere Haelfte eines Equirect-Panoramas (Poly Haven HDRI)
+const SKY_GLSL = /* glsl */ `
+  uniform sampler2D uSky;
+  uniform float uSkyScale;
+  vec3 skyColor(vec3 d) {
+    float u = atan(d.z, d.x) * 0.15915494 + 0.5;
+    float v = asin(clamp(d.y, 0.0, 1.0)) * 0.63661977;
+    return texture2D(uSky, vec2(u, max(v, 0.002))).rgb * uSkyScale;
+  }
+`;
 
 export class Ocean {
-  constructor(level) {
+  constructor(level, assets) {
     this.waves = [];
     for (let i = 0; i < MAX_WAVES; i++) {
       const w = level.waves[i];
@@ -20,24 +32,30 @@ export class Ocean {
     }
     this.time = 0;
     this.ampSum = this.waves.reduce((s, w) => s + w.amp, 0) || 1;
+    const islands = [];
+    for (let i = 0; i < MAX_ISLANDS; i++) islands.push(new THREE.Vector3(1e5, 1e5, 0));
 
     const uniforms = {
       uTime: { value: 0 },
       uWaves: { value: this.waves.map((w) => new THREE.Vector4(w.dx, w.dz, w.amp, w.k)) },
       uDeep: { value: new THREE.Color(level.water.deep) },
-      uShallow: { value: new THREE.Color(level.water.shallow) },
-      uHorizon: { value: new THREE.Color(level.sky.horizon) },
-      uZenith: { value: new THREE.Color(level.sky.zenith) },
+      uScatter: { value: new THREE.Color(level.water.scatter) },
       uSunDir: { value: new THREE.Vector3(...level.sun.dir).normalize() },
-      uSunColor: { value: new THREE.Color(level.sun.color) },
-      uFogColor: { value: new THREE.Color(level.sky.horizon) },
+      uSunColor: { value: new THREE.Color(level.sun.color).multiplyScalar(level.sun.intensity) },
+      uFogColor: { value: assets.horizon.clone() },
       uFogDensity: { value: level.fog },
       uFoam: { value: level.water.foam },
       uAmpSum: { value: this.ampSum },
+      uSky: { value: assets.sky },
+      uSkyScale: { value: assets.skyScale },
+      uNormalMap: { value: assets.waterNormal },
+      uFoamMap: { value: assets.foam },
+      uIslands: { value: islands },
+      uRough: { value: level.water.rough ?? 0.6 },
     };
     this.uniforms = uniforms;
 
-    const geo = new THREE.PlaneGeometry(900, 900, 220, 220);
+    const geo = new THREE.PlaneGeometry(900, 900, 240, 240);
     geo.rotateX(-Math.PI / 2);
     this.material = new THREE.ShaderMaterial({
       uniforms,
@@ -54,7 +72,6 @@ export class Ocean {
             float ph = w.w * dot(w.xy, wp.xz) - sqrt(9.81 * w.w) * uTime + float(i) * 1.7;
             h += w.z * sin(ph);
           }
-          // weiche Abnahme zum Horizont, damit der Rand ruhig bleibt
           float d = length(wp.xz - cameraPosition.xz);
           h *= 1.0 - smoothstep(250.0, 440.0, d);
           wp.y += h;
@@ -66,22 +83,23 @@ export class Ocean {
         precision highp float;
         uniform float uTime;
         uniform vec4 uWaves[${MAX_WAVES}];
-        uniform vec3 uDeep, uShallow, uHorizon, uZenith, uSunColor, uFogColor, uSunDir;
-        uniform float uFogDensity, uFoam, uAmpSum;
+        uniform vec3 uDeep, uScatter, uSunColor, uFogColor, uSunDir;
+        uniform float uFogDensity, uFoam, uAmpSum, uRough;
+        uniform sampler2D uNormalMap, uFoamMap;
+        uniform vec3 uIslands[${MAX_ISLANDS}];
         varying vec3 vWorld;
         varying float vH;
+        ${SKY_GLSL}
 
-        float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-        float noise(vec2 p) {
-          vec2 i = floor(p), f = fract(p);
-          vec2 u = f * f * (3.0 - 2.0 * f);
-          return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
-        }
+        vec3 nmap(vec2 uv) { return texture2D(uNormalMap, uv).xyz * 2.0 - 1.0; }
 
         void main() {
           vec2 p = vWorld.xz;
-          float d = length(vWorld - cameraPosition);
+          vec3 toCam = cameraPosition - vWorld;
+          float d = length(toCam);
+          vec3 V = toCam / d;
           float fade = 1.0 - smoothstep(250.0, 440.0, length(p - cameraPosition.xz));
+          // grosse Wellen: analytische Ableitung
           vec2 grad = vec2(0.0);
           for (int i = 0; i < ${MAX_WAVES}; i++) {
             vec4 w = uWaves[i];
@@ -89,29 +107,48 @@ export class Ocean {
             grad += w.z * w.w * cos(ph) * w.xy;
           }
           grad *= fade;
-          // feine Kraeuselwellen (nur Optik)
-          float rf = 1.0 - smoothstep(30.0, 160.0, d);
-          vec2 r1 = vec2(0.8, 0.6), r2 = vec2(-0.5, 0.86), r3 = vec2(0.1, -1.0);
-          grad += rf * 0.06 * (r1 * cos(dot(r1, p) * 1.9 - uTime * 4.3) + r2 * cos(dot(r2, p) * 2.7 - uTime * 5.1) + r3 * cos(dot(r3, p) * 3.9 - uTime * 6.2));
-          vec3 N = normalize(vec3(-grad.x, 1.0, -grad.y));
-          vec3 V = normalize(cameraPosition - vWorld);
+          // kleine Wellen: FFT-Ozean-Normalmap, zwei Lagen, gegeneinander laufend
+          vec3 n1 = nmap(p / 48.0 + vec2(0.012, 0.008) * uTime);
+          vec3 n2 = nmap(p / 17.0 * mat2(0.8, -0.6, 0.6, 0.8) - vec2(0.02, -0.013) * uTime);
+          vec3 n3 = nmap(p / 6.3 + vec2(-0.03, 0.05) * uTime);
+          float detail = mix(1.0, 0.25, smoothstep(40.0, 260.0, d));
+          vec2 small = (n1.xy * 0.55 + n2.xy * 0.4 + n3.xy * 0.25 * (1.0 - smoothstep(10.0, 60.0, d))) * uRough * detail;
+          vec3 N = normalize(vec3(-grad.x + small.x, 1.0, -grad.y + small.y));
+
           float ndv = max(dot(N, V), 0.0);
           float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
           vec3 R = reflect(-V, N);
-          R.y = abs(R.y);
-          vec3 sky = mix(uHorizon, uZenith, pow(clamp(R.y, 0.0, 1.0), 0.5));
+          R.y = max(R.y, 0.02);
+          vec3 refl = skyColor(normalize(R));
+
+          // Wasserkoerper: Absorption + Streuung (Licht durch Wellenkaemme)
           float crest = clamp(vH / uAmpSum * 0.5 + 0.5, 0.0, 1.0);
-          vec3 water = mix(uDeep, uShallow, crest * 0.7);
-          // Lichtstreuung im Wellenkamm (Subsurface)
-          float sss = pow(max(dot(V, -uSunDir), 0.0), 3.0) * crest;
-          water += uShallow * sss * 0.6;
-          vec3 col = mix(water, sky, fres * 0.85);
-          float spec = pow(max(dot(R, uSunDir), 0.0), 220.0) * 3.5 + pow(max(dot(R, uSunDir), 0.0), 18.0) * 0.12;
-          col += uSunColor * spec;
-          // Schaum auf den Kaemmen
-          float n = noise(p * 0.35 + uTime * 0.2) * 0.6 + noise(p * 1.3 - uTime * 0.3) * 0.4;
-          float foam = smoothstep(0.82, 1.05, crest + n * 0.18) * uFoam * smoothstep(-0.2, 0.6, n);
-          col = mix(col, vec3(0.92, 0.95, 1.0) * (0.45 + 0.4 * uSunColor), foam * 0.6);
+          float sunUp = clamp(uSunDir.y * 2.0 + 0.2, 0.0, 1.0);
+          vec3 body = uDeep * (0.6 + 0.4 * sunUp);
+          float sss = pow(max(dot(V, -vec3(uSunDir.x, 0.0, uSunDir.z)), 0.0), 4.0) * (0.3 + crest) ;
+          body += uScatter * (0.25 * crest + sss * 0.6) * (0.4 + 0.6 * sunUp);
+          body += uScatter * 0.15 * max(dot(N, uSunDir), 0.0);
+
+          vec3 col = mix(body, refl, fres);
+          // Sonnenglanz (Blinn-Phong mit Glanzstreifen)
+          vec3 H = normalize(uSunDir + V);
+          float nh = max(dot(N, H), 0.0);
+          col += uSunColor * (pow(nh, 1200.0) * 5.0 + pow(nh, 120.0) * 0.12) * (0.3 + fres) * 1.6;
+
+          // Schaum: Wellenkaemme + Kuestenlinie
+          float foamTex = texture2D(uFoamMap, p / 14.0 + vec2(0.01, 0.0) * uTime).r * 0.6
+                        + texture2D(uFoamMap, p / 5.3 - vec2(0.0, 0.02) * uTime).r * 0.4;
+          float crestFoam = smoothstep(0.86, 1.02, crest + small.x * 0.1) * uFoam;
+          float shore = 0.0;
+          for (int i = 0; i < ${MAX_ISLANDS}; i++) {
+            vec3 is = uIslands[i];
+            float e = length(p - is.xy) - is.z;
+            shore = max(shore, 1.0 - smoothstep(0.0, 7.0 + 2.0 * sin(uTime * 0.8 + float(i)), e));
+          }
+          float foam = clamp(crestFoam * smoothstep(0.3, 0.8, foamTex) * 1.3 + shore * smoothstep(0.25, 0.7, foamTex + shore * 0.3), 0.0, 1.0);
+          vec3 foamCol = skyColor(vec3(0.0, 1.0, 0.0)) * 0.5 + uSunColor * 0.25 * max(uSunDir.y, 0.1);
+          col = mix(col, foamCol, foam * 0.85);
+
           float fog = 1.0 - exp(-uFogDensity * uFogDensity * d * d);
           col = mix(col, uFogColor, clamp(fog, 0.0, 1.0));
           gl_FragColor = vec4(col, 1.0);
@@ -123,11 +160,15 @@ export class Ocean {
     this.mesh.frustumCulled = false;
   }
 
+  setIslands(list) {
+    const arr = this.uniforms.uIslands.value;
+    list.slice(0, MAX_ISLANDS).forEach((c, i) => arr[i].set(c.x, c.z, c.shore ?? c.r));
+  }
+
   update(dt, camPos) {
     this.time += dt;
     this.uniforms.uTime.value = this.time;
-    // Gitter mitfuehren, auf Rasterweite einrasten (kein "Schwimmen")
-    const step = 900 / 220;
+    const step = 900 / 240;
     this.mesh.position.x = Math.round(camPos.x / step) * step;
     this.mesh.position.z = Math.round(camPos.z / step) * step;
   }
@@ -139,7 +180,6 @@ export class Ocean {
     return h;
   }
 
-  // Gradient (dh/dx, dh/dz)
   gradient(x, z, out) {
     let gx = 0, gz = 0;
     const t = this.time;
@@ -153,7 +193,6 @@ export class Ocean {
     return out;
   }
 
-  // vertikale Geschwindigkeit der Oberflaeche
   surfaceVel(x, z) {
     let v = 0;
     const t = this.time;
@@ -162,21 +201,18 @@ export class Ocean {
   }
 }
 
-export function createSky(level) {
-  const geo = new THREE.SphereGeometry(1500, 32, 16);
+export function createSky(level, assets) {
+  const geo = new THREE.SphereGeometry(1500, 48, 24);
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
     uniforms: {
-      uHorizon: { value: new THREE.Color(level.sky.horizon) },
-      uZenith: { value: new THREE.Color(level.sky.zenith) },
+      uSky: { value: assets.sky },
+      uSkyScale: { value: assets.skyScale },
+      uHorizon: { value: assets.horizon.clone() },
       uSunDir: { value: new THREE.Vector3(...level.sun.dir).normalize() },
-      uSunColor: { value: new THREE.Color(level.sun.color) },
-      uSunSize: { value: level.sun.size ?? 1 },
-      uClouds: { value: level.sky.clouds },
-      uCloudColor: { value: new THREE.Color(level.sky.cloudColor ?? '#ffffff') },
-      uStars: { value: level.sky.stars ? 1 : 0 },
-      uTime: { value: 0 },
+      uSunColor: { value: new THREE.Color(level.sun.color).multiplyScalar(level.sun.intensity) },
+      uSunSize: { value: level.sun.disk ?? 1 },
       uFlash: { value: 0 },
     },
     vertexShader: /* glsl */ `
@@ -188,36 +224,18 @@ export function createSky(level) {
       }`,
     fragmentShader: /* glsl */ `
       precision highp float;
-      uniform vec3 uHorizon, uZenith, uSunDir, uSunColor, uCloudColor;
-      uniform float uClouds, uStars, uTime, uFlash, uSunSize;
+      uniform vec3 uHorizon, uSunDir, uSunColor;
+      uniform float uFlash, uSunSize;
       varying vec3 vDir;
-      float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-      float noise(vec2 p) {
-        vec2 i = floor(p), f = fract(p);
-        vec2 u = f * f * (3.0 - 2.0 * f);
-        return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
-      }
-      float fbm(vec2 p) { float v = 0.0, a = 0.5; for (int i = 0; i < 5; i++) { v += a * noise(p); p *= 2.03; a *= 0.5; } return v; }
+      ${SKY_GLSL}
       void main() {
         vec3 d = normalize(vDir);
-        float y = max(d.y, 0.0);
-        vec3 col = mix(uHorizon, uZenith, pow(y, 0.45));
+        vec3 col = skyColor(d);
+        // Sonne/Mond: helle Scheibe fuer Bloom
         float s = max(dot(d, uSunDir), 0.0);
-        col += uSunColor * (pow(s, 8.0) * 0.25 + pow(s, 64.0) * 0.5);
-        col += uSunColor * smoothstep(0.9993 - 0.0006 * uSunSize, 0.9996 - 0.0004 * uSunSize, s) * 4.0;
-        if (uStars > 0.5) {
-          vec2 sp = d.xz / (d.y + 0.15) * 180.0;
-          float st = step(0.996, hash(floor(sp)));
-          col += vec3(st) * smoothstep(0.05, 0.4, d.y) * (0.6 + 0.4 * sin(uTime * 3.0 + hash(floor(sp)) * 40.0));
-        }
-        if (uClouds > 0.0 && d.y > 0.0) {
-          vec2 cp = d.xz / (d.y + 0.08) * 1.6 + vec2(uTime * 0.01, 0.0);
-          float c = fbm(cp);
-          float cov = smoothstep(1.0 - uClouds, 1.0 - uClouds + 0.35, c);
-          vec3 cc = uCloudColor * (0.75 + 0.5 * fbm(cp * 2.0 + 3.0)) + uSunColor * pow(s, 6.0) * 0.4;
-          col = mix(col, cc, cov * smoothstep(0.0, 0.12, d.y) * 0.9);
-        }
-        col = mix(col, uHorizon, smoothstep(0.08, 0.0, d.y));
+        col += uSunColor * smoothstep(0.99985 - 0.0002 * uSunSize, 0.99995 - 0.0001 * uSunSize, s) * 12.0 * uSunSize;
+        col += uSunColor * pow(s, 400.0) * 0.6;
+        col = mix(col, uHorizon, smoothstep(0.03, -0.02, d.y));
         col += vec3(0.6, 0.65, 0.8) * uFlash;
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>

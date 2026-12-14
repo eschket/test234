@@ -20,12 +20,17 @@ export class Particles {
     const cv = document.createElement('canvas');
     cv.width = cv.height = 64;
     const ctx = cv.getContext('2d');
-    const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
-    g.addColorStop(0, 'rgba(255,255,255,1)');
-    g.addColorStop(0.4, 'rgba(255,255,255,0.6)');
-    g.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, 64, 64);
+    // wolkiger Wassernebel aus vielen kleinen Tropfen-Flecken
+    for (let i = 0; i < 70; i++) {
+      const a = Math.random() * Math.PI * 2, d = Math.pow(Math.random(), 0.7) * 22;
+      const x = 32 + Math.cos(a) * d, y = 32 + Math.sin(a) * d, r = 2 + Math.random() * 7;
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+      const al = 0.35 * (1 - d / 26);
+      g.addColorStop(0, `rgba(255,255,255,${al})`);
+      g.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(x - r, y - r, r * 2, r * 2);
+    }
     const tex = new THREE.CanvasTexture(cv);
     this.material = new THREE.ShaderMaterial({
       transparent: true,
@@ -76,7 +81,7 @@ export class Particles {
       }
       this.size[i] += this.grow[i] * dt;
       const f = this.life[i] / this.maxLife[i];
-      this.alpha[i] = this.kind[i] === 0 ? Math.min(1, f * 2) * 0.6 : f * 0.32;
+      this.alpha[i] = this.kind[i] === 0 ? Math.min(1, f * 2) * 0.42 : f * 0.28;
     }
     const g = this.points.geometry;
     g.attributes.position.needsUpdate = true;

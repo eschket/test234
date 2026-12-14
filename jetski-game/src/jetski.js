@@ -1,97 +1,267 @@
 import * as THREE from 'three';
 import { G } from './ocean.js';
 import { rampHeight } from './world.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
-export function buildJetskiModel(colors) {
-  const root = new THREE.Group();
-  const hullMat = new THREE.MeshPhysicalMaterial({ color: colors.hull, roughness: 0.25, metalness: 0.1, clearcoat: 1, clearcoatRoughness: 0.15 });
-  const accentMat = new THREE.MeshStandardMaterial({ color: colors.accent, roughness: 0.4 });
-  const darkMat = new THREE.MeshStandardMaterial({ color: '#15171a', roughness: 0.6 });
-  const suitMat = new THREE.MeshStandardMaterial({ color: colors.suit, roughness: 0.7 });
-  const skinMat = new THREE.MeshStandardMaterial({ color: '#e0b090', roughness: 0.8 });
-
-  // Rumpf: Draufsicht-Umriss, extrudiert (Laenge entlang +x = vorne)
+function hullShape(scale = 1) {
   const s = new THREE.Shape();
-  s.moveTo(-1.5, -0.55);
-  s.lineTo(0.6, -0.6);
-  s.quadraticCurveTo(1.5, -0.45, 1.75, 0);
-  s.quadraticCurveTo(1.5, 0.45, 0.6, 0.6);
-  s.lineTo(-1.5, 0.55);
-  s.quadraticCurveTo(-1.62, 0, -1.5, -0.55);
-  const hullGeo = new THREE.ExtrudeGeometry(s, { depth: 0.45, bevelEnabled: true, bevelThickness: 0.12, bevelSize: 0.12, bevelSegments: 3, curveSegments: 10 });
-  hullGeo.rotateX(Math.PI / 2);
-  hullGeo.translate(0, 0.2, 0);
-  // Bug anheben (V-Form)
-  const hp = hullGeo.attributes.position;
-  for (let i = 0; i < hp.count; i++) {
-    const x = hp.getX(i), y = hp.getY(i);
-    if (y < 0) hp.setY(i, y + Math.max(0, x - 0.4) * 0.22 - Math.abs(hp.getZ(i)) * -0.15);
+  const k = scale;
+  s.moveTo(-1.55 * k, -0.56 * k);
+  s.lineTo(0.5 * k, -0.62 * k);
+  s.bezierCurveTo(1.25 * k, -0.6 * k, 1.75 * k, -0.3 * k, 1.9 * k, 0);
+  s.bezierCurveTo(1.75 * k, 0.3 * k, 1.25 * k, 0.6 * k, 0.5 * k, 0.62 * k);
+  s.lineTo(-1.55 * k, 0.56 * k);
+  s.quadraticCurveTo(-1.68 * k, 0, -1.55 * k, -0.56 * k);
+  return s;
+}
+function extrudeHull(scale, depth, bevel, y) {
+  const g = new THREE.ExtrudeGeometry(hullShape(scale), { depth, bevelEnabled: true, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 5, curveSegments: 24 });
+  g.rotateX(Math.PI / 2);
+  g.translate(0, y, 0);
+  return g;
+}
+function decalTexture(colors, num) {
+  const c = document.createElement('canvas');
+  c.width = 1024; c.height = 128;
+  const x = c.getContext('2d');
+  x.fillStyle = colors.hull; x.fillRect(0, 0, 1024, 128);
+  x.fillStyle = colors.accent;
+  x.beginPath(); x.moveTo(0, 90); x.lineTo(700, 40); x.lineTo(1024, 30); x.lineTo(1024, 60); x.lineTo(720, 70); x.lineTo(0, 118); x.fill();
+  x.fillStyle = 'rgba(0,0,0,0.35)';
+  x.beginPath(); x.moveTo(0, 118); x.lineTo(720, 70); x.lineTo(1024, 60); x.lineTo(1024, 75); x.lineTo(740, 85); x.lineTo(0, 128); x.fill();
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
+
+// Rumpf als Loft: Querschnitte entlang der Laenge (x = vorne)
+function hullLoft() {
+  const stations = 40, ring = 28;
+  const x0 = -1.62, x1 = 1.95;
+  const pos = [], uv = [], idx = [], lowerFlag = [];
+  for (let i = 0; i <= stations; i++) {
+    const t = i / stations;
+    const x = x0 + (x1 - x0) * t;
+    // Halbbreite: hinten fast voll, vorne spitz zulaufend
+    const nose = Math.max(0, (t - 0.55) / 0.45);
+    const w = 0.6 * Math.sqrt(Math.max(0, 1 - Math.pow(nose, 2.2))) * (t < 0.04 ? 0.92 + t * 2 : 1);
+    const keel = -0.32 + nose * nose * 0.42;          // Bug steigt an
+    const deck = 0.42 + Math.sin(Math.min(1, t * 1.3) * Math.PI) * 0.05 - nose * 0.08;
+    const prof = [
+      [0.0, keel], [0.35, keel + 0.1], [0.75, -0.05], [0.95, 0.08], [1.0, 0.18],
+      [0.93, 0.32], [0.8, deck - 0.03], [0.5, deck + 0.02], [0.0, deck + 0.04],
+    ];
+    // Profil auf 'ring' Punkte (eine Seite) interpolieren, dann spiegeln
+    const half = [];
+    for (let k = 0; k <= ring / 2; k++) {
+      const f = (k / (ring / 2)) * (prof.length - 1);
+      const a = Math.floor(f), b = Math.min(prof.length - 1, a + 1), m = f - a;
+      half.push([prof[a][0] * (1 - m) + prof[b][0] * m, prof[a][1] * (1 - m) + prof[b][1] * m, f]);
+    }
+    const pts = [];
+    for (let k = 0; k < half.length; k++) pts.push([half[k][0] * w, half[k][1], half[k][2]]);
+    for (let k = half.length - 2; k > 0; k--) pts.push([-half[k][0] * w, half[k][1], half[k][2]]);
+    for (const [z, y, f] of pts) {
+      pos.push(x, y, z);
+      uv.push(t, (y + 0.32) / 0.8);
+      lowerFlag.push(f < 3.4 ? 1 : 0);
+    }
   }
-  hullGeo.computeVertexNormals();
-  const hull = new THREE.Mesh(hullGeo, hullMat);
-  root.add(hull);
+  const n = ring;
+  for (let i = 0; i < stations; i++) for (let k = 0; k < n; k++) {
+    const a = i * n + k, b = i * n + ((k + 1) % n), c = (i + 1) * n + k, d = (i + 1) * n + ((k + 1) % n);
+    idx.push(a, c, b, b, c, d);
+  }
+  const build = (lower) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    const sel = [];
+    // pro Viereck entscheiden (gerade Trennlinie zwischen Lack und Unterrumpf)
+    for (let q = 0; q < idx.length; q += 6) {
+      const isLower = lowerFlag[idx[q]] === 1 && lowerFlag[idx[q + 2]] === 1;
+      if (isLower === lower) for (let j = 0; j < 6; j++) sel.push(idx[q + j]);
+    }
+    g.setIndex(sel);
+    g.computeVertexNormals();
+    return g;
+  };
+  // Heckspiegel (Rueckwand) schliessen
+  const back = [];
+  for (let k = 0; k < n; k++) back.push(new THREE.Vector2(pos[k * 3 + 2], pos[k * 3 + 1]));
+  const shape = new THREE.Shape(back);
+  const transom = new THREE.ShapeGeometry(shape);
+  transom.rotateY(Math.PI / 2);
+  transom.translate(x0, 0, 0);
+  return { upper: build(false), lower: build(true), transom };
+}
 
-  const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.08, 1.28), accentMat);
-  stripe.position.set(-0.15, 0.02, 0);
-  root.add(stripe);
+// Alle statischen Teile einer Gruppe je Material zu einem Mesh zusammenfassen (weniger Draw-Calls)
+function mergeByMaterial(group, skip) {
+  group.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
+  const buckets = new Map();
+  const remove = [];
+  group.traverse((o) => {
+    if (!o.isMesh) return;
+    let p = o.parent; while (p && p !== group) { if (p === skip) return; p = p.parent; }
+    if (o === skip) return;
+    let g = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone();
+    for (const k of Object.keys(g.attributes)) if (!['position', 'normal', 'uv'].includes(k)) g.deleteAttribute(k);
+    if (!g.attributes.uv) g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(g.attributes.position.count * 2), 2));
+    g.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld));
+    if (!buckets.has(o.material)) buckets.set(o.material, []);
+    buckets.get(o.material).push(g);
+    remove.push(o);
+  });
+  remove.forEach((o) => o.parent.remove(o));
+  for (const [mat, list] of buckets) {
+    const m = new THREE.Mesh(mergeGeometries(list), mat);
+    m.castShadow = m.receiveShadow = true;
+    group.add(m);
+  }
+}
 
-  // Haube / Nase
-  const hood = new THREE.Mesh(new THREE.SphereGeometry(0.55, 16, 10, 0, Math.PI * 2, 0, Math.PI / 2), hullMat);
-  hood.scale.set(1.5, 0.7, 0.95);
-  hood.position.set(0.75, 0.32, 0);
+export function buildJetskiModel(colors, num = 1) {
+  const root = new THREE.Group();
+  const paint = new THREE.MeshPhysicalMaterial({ color: '#ffffff', map: decalTexture(colors, num), roughness: 0.32, metalness: 0.0, clearcoat: 1, clearcoatRoughness: 0.06 });
+  const hullMat = new THREE.MeshPhysicalMaterial({ color: colors.hull, roughness: 0.32, clearcoat: 1, clearcoatRoughness: 0.06 });
+  const lowerMat = new THREE.MeshPhysicalMaterial({ color: '#17191c', roughness: 0.45, clearcoat: 0.6, clearcoatRoughness: 0.2 });
+  const rubber = new THREE.MeshStandardMaterial({ color: '#0c0d0f', roughness: 0.9 });
+  const chrome = new THREE.MeshStandardMaterial({ color: '#d9dde2', roughness: 0.12, metalness: 1 });
+  const seatMat = new THREE.MeshPhysicalMaterial({ color: '#202226', roughness: 0.55, sheen: 0.5, sheenColor: new THREE.Color('#555') });
+  const seatAccent = new THREE.MeshPhysicalMaterial({ color: colors.hull, roughness: 0.5 });
+  const glass = new THREE.MeshPhysicalMaterial({ color: '#0b1418', roughness: 0.04, metalness: 0.2, clearcoat: 1 });
+
+  // Rumpf: geschwungene Bootsform, unten dunkel, oben lackiert mit Dekor
+  const hl = hullLoft();
+  root.add(new THREE.Mesh(hl.lower, lowerMat), new THREE.Mesh(hl.upper, paint), new THREE.Mesh(hl.transom, lowerMat));
+  // Haube vorn
+  const hood = new THREE.Mesh(new THREE.SphereGeometry(0.6, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2), hullMat);
+  hood.scale.set(1.45, 0.55, 0.78);
+  hood.position.set(0.8, 0.4, 0);
   root.add(hood);
-  const shield = new THREE.Mesh(new THREE.SphereGeometry(0.4, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), new THREE.MeshPhysicalMaterial({ color: '#223344', roughness: 0.05, transmission: 0.3, transparent: true, opacity: 0.7 }));
-  shield.scale.set(0.8, 0.9, 1.1);
-  shield.position.set(0.35, 0.5, 0);
-  shield.rotation.z = -0.5;
+  const vent = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.04, 0.5), rubber);
+  vent.position.set(0.95, 0.72, 0);
+  vent.rotation.z = -0.25;
+  root.add(vent);
+  // Windschild
+  const shield = new THREE.Mesh(new THREE.SphereGeometry(0.42, 24, 12, 0, Math.PI * 2, 0, Math.PI / 2), glass);
+  shield.scale.set(0.55, 0.9, 1.15);
+  shield.position.set(0.4, 0.66, 0);
+  shield.rotation.z = -0.65;
   root.add(shield);
 
-  // Sitz
-  const seat = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 1.0, 4, 10), darkMat);
-  seat.rotation.z = Math.PI / 2;
-  seat.position.set(-0.65, 0.42, 0);
-  seat.scale.set(1, 1, 1.05);
-  root.add(seat);
-
-  // Lenker
-  const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.0, 8), darkMat);
+  // Lenksaeule + Lenker + Griffe + Spiegel
+  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.1, 0.45, 12), lowerMat);
+  stem.position.set(0.25, 0.76, 0);
+  stem.rotation.z = 0.45;
+  const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.95, 12), chrome);
   bar.rotation.x = Math.PI / 2;
-  bar.position.set(0.15, 0.85, 0);
-  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 0.5, 8), darkMat);
-  stem.position.set(0.25, 0.62, 0);
-  stem.rotation.z = 0.4;
-  root.add(bar, stem);
-
-  // Fahrer
-  const rider = new THREE.Group();
-  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.24, 0.55, 4, 10), suitMat);
-  torso.position.set(-0.35, 1.12, 0);
-  torso.rotation.z = -0.55;
-  const vest = new THREE.Mesh(new THREE.CapsuleGeometry(0.27, 0.3, 4, 10), new THREE.MeshStandardMaterial({ color: colors.hull, roughness: 0.6 }));
-  vest.position.copy(torso.position);
-  vest.rotation.copy(torso.rotation);
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.2, 14, 10), skinMat);
-  head.position.set(-0.05, 1.62, 0);
-  const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.235, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.6), new THREE.MeshPhysicalMaterial({ color: colors.accent, roughness: 0.2, clearcoat: 1 }));
-  helmet.position.copy(head.position);
-  helmet.rotation.z = -0.4;
-  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.12, 0.3), darkMat);
-  visor.position.set(0.15, 1.63, 0);
-  rider.add(torso, vest, head, helmet, visor);
-  for (const side of [-1, 1]) {
-    const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.08, 0.5, 3, 6), suitMat);
-    arm.position.set(-0.02, 1.1, side * 0.32);
-    arm.rotation.set(side * 0.25, 0, -1.2);
-    const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.1, 0.6, 3, 6), suitMat);
-    leg.position.set(-0.45, 0.72, side * 0.3);
-    leg.rotation.set(0, 0, -1.1);
-    const shin = new THREE.Mesh(new THREE.CapsuleGeometry(0.09, 0.45, 3, 6), suitMat);
-    shin.position.set(-0.2, 0.5, side * 0.36);
-    shin.rotation.set(0, 0, 0.3);
-    rider.add(arm, leg, shin);
+  bar.position.set(0.15, 0.96, 0);
+  root.add(stem, bar);
+  for (const s of [-1, 1]) {
+    const grip = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.22, 12), rubber);
+    grip.rotation.x = Math.PI / 2;
+    grip.position.set(0.15, 0.96, s * 0.5);
+    const mirror = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 8), lowerMat);
+    mirror.scale.set(0.35, 0.7, 1.2);
+    mirror.position.set(0.35, 0.9, s * 0.42);
+    root.add(grip, mirror);
   }
+
+  // Sitzbank (zweifarbig) und Fussmulden
+  const seatG = new THREE.CapsuleGeometry(0.3, 1.15, 8, 20);
+  seatG.rotateZ(Math.PI / 2);
+  const seat = new THREE.Mesh(seatG, seatMat);
+  seat.scale.set(1, 0.75, 1.0);
+  seat.position.set(-0.6, 0.62, 0);
+  const seatStripe = new THREE.Mesh(seatG, seatAccent);
+  seatStripe.scale.set(1.002, 0.2, 1.01);
+  seatStripe.position.set(-0.6, 0.56, 0);
+  root.add(seat, seatStripe);
+  for (const s of [-1, 1]) {
+    const well = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.04, 0.18), rubber);
+    well.position.set(-0.55, 0.43, s * 0.33);
+    root.add(well);
+  }
+  // Heckplattform, Duese, Haltegriff
+  const deckRear = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.05, 0.7), rubber);
+  deckRear.position.set(-1.33, 0.42, 0);
+  const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.16, 0.35, 16, 1, true), chrome);
+  nozzle.rotation.z = Math.PI / 2;
+  nozzle.position.set(-1.72, -0.1, 0);
+  const handle = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.03, 8, 16, Math.PI), chrome);
+  handle.position.set(-1.2, 0.8, 0);
+  handle.rotation.y = Math.PI / 2;
+  root.add(deckRear, nozzle, handle);
+
+  // ---------- Fahrer ----------
+  const rider = new THREE.Group();
+  const suit = new THREE.MeshPhysicalMaterial({ color: colors.suit, roughness: 0.55, sheen: 0.6, sheenColor: new THREE.Color('#888') });
+  const vestMat = new THREE.MeshPhysicalMaterial({ color: colors.hull, roughness: 0.5, sheen: 0.4 });
+  const skin = new THREE.MeshStandardMaterial({ color: '#c99a7a', roughness: 0.7 });
+  const helmetMat = new THREE.MeshPhysicalMaterial({ color: colors.accent, roughness: 0.2, clearcoat: 1, clearcoatRoughness: 0.05 });
+  const visorMat = new THREE.MeshPhysicalMaterial({ color: '#050608', roughness: 0.02, metalness: 0.6, clearcoat: 1 });
+  const torsoProf = [[0, 0], [0.2, 0.02], [0.24, 0.2], [0.27, 0.45], [0.25, 0.62], [0.12, 0.72], [0, 0.73]].map(([r, y]) => new THREE.Vector2(r, y));
+  const torso = new THREE.Mesh(new THREE.LatheGeometry(torsoProf, 20), suit);
+  torso.scale.set(1, 1, 0.8);
+  const vest = new THREE.Mesh(new THREE.LatheGeometry(torsoProf.map((v) => new THREE.Vector2(v.x * 1.12, v.y)).slice(1, 5), 20), vestMat);
+  vest.scale.set(1, 1, 0.82);
+  vest.position.y = 0.02;
+  const upper = new THREE.Group();
+  upper.add(torso, vest);
+  upper.position.set(-0.45, 0.88, 0);
+  upper.rotation.z = -0.45;
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.08, 0.12, 10), skin);
+  neck.position.set(0, 0.78, 0);
+  const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.2, 24, 16), helmetMat);
+  helmet.scale.set(1.1, 1.0, 0.95);
+  helmet.position.set(0.02, 0.95, 0);
+  const visor = new THREE.Mesh(new THREE.SphereGeometry(0.2, 24, 16), visorMat);
+  visor.scale.set(0.55, 0.42, 0.82);
+  visor.position.set(0.18, 0.94, 0);
+  const chin = new THREE.Mesh(new THREE.SphereGeometry(0.12, 16, 10), helmetMat);
+  chin.scale.set(1, 0.7, 1.1);
+  chin.position.set(0.12, 0.82, 0);
+  upper.add(neck, helmet, visor, chin);
+  rider.add(upper);
+  // Arme zum Lenker (Ober- und Unterarm)
+  for (const s of [-1, 1]) {
+    const shoulder = new THREE.Vector3(-0.14, 1.42, s * 0.25);
+    const hand = new THREE.Vector3(0.15, 1.1, s * 0.48);
+    const elbow = new THREE.Vector3(-0.06, 1.16, s * 0.42);
+    for (const [a, b, r] of [[shoulder, elbow, 0.095], [elbow, hand, 0.08]]) {
+      const len = a.distanceTo(b);
+      const seg = new THREE.Mesh(new THREE.CapsuleGeometry(r, len, 4, 10), suit);
+      seg.position.copy(a).add(b).multiplyScalar(0.5);
+      seg.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), b.clone().sub(a).normalize());
+      rider.add(seg);
+    }
+    const glove = new THREE.Mesh(new THREE.SphereGeometry(0.065, 10, 8), rubber);
+    glove.position.copy(hand);
+    rider.add(glove);
+    // Beine: Oberschenkel auf Sitz, Unterschenkel in Fussmulde
+    const hip = new THREE.Vector3(-0.55, 0.95, s * 0.17);
+    const knee = new THREE.Vector3(-0.05, 0.98, s * 0.33);
+    const foot = new THREE.Vector3(-0.35, 0.62, s * 0.46);
+    for (const [a, b, r] of [[hip, knee, 0.12], [knee, foot, 0.095]]) {
+      const len = a.distanceTo(b);
+      const seg = new THREE.Mesh(new THREE.CapsuleGeometry(r, len, 4, 10), suit);
+      seg.position.copy(a).add(b).multiplyScalar(0.5);
+      seg.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), b.clone().sub(a).normalize());
+      rider.add(seg);
+    }
+    const boot = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.1, 0.12), rubber);
+    boot.position.set(-0.28, 0.62, s * 0.46);
+    rider.add(boot);
+  }
+  rider.userData.base = -0.15;
+  rider.position.y = -0.15;
   root.add(rider);
-  root.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+  mergeByMaterial(rider);
+  mergeByMaterial(root, rider);
   return { root, rider, hullMat };
 }
 
@@ -113,13 +283,13 @@ export class Jetski {
     this.colors = colors;
     this.name = colors.name;
     this.isPlayer = isPlayer;
-    const m = buildJetskiModel(colors);
+    const m = buildJetskiModel(colors, index + 1);
     this.object = new THREE.Group();
     this.body = m.root;
     this.rider = m.rider;
     this.object.add(this.body);
     // Blob-Schatten auf dem Wasser
-    this.shadow = new THREE.Mesh(new THREE.CircleGeometry(1.4, 20), new THREE.MeshBasicMaterial({ color: '#000000', transparent: true, opacity: 0.3, depthWrite: false }));
+    this.shadow = new THREE.Mesh(new THREE.CircleGeometry(1.4, 24), new THREE.MeshBasicMaterial({ color: '#000000', map: blobTexture(), transparent: true, opacity: 0.3, depthWrite: false }));
     this.shadow.rotation.x = -Math.PI / 2;
     this.shadow.scale.set(1.6, 0.8, 1);
     // Schild-Blase
@@ -262,6 +432,8 @@ export class Jetski {
         if (input.throttle < 0) aF = 6 * input.throttle * ctrl;
         // Wasserwiderstand: linear + quadratisch (Gleitfahrt)
         aF -= Math.sign(vF) * (0.1 * Math.abs(vF) + 0.0122 * vF * vF);
+        // ausserhalb der Fahrrinne: zusaetzlicher Widerstand (Seegras/Flachwasser)
+        aF -= (input.offCourse || 0) * vF * 1.1;
         // Seitliche Fuehrung durch den Rumpf (Kiel) -> Carving
         const grip = this.wipeout > 0 ? 1.5 : 5.5;
         const newVR = vR * Math.exp(-grip * dt);
@@ -382,7 +554,7 @@ export class Jetski {
     // Fahrer-Animation
     const lean = this.wipeout > 0 ? Math.sin(time * 10) * 0.3 : this.steer * 0.3;
     this.rider.rotation.x = lean;
-    this.rider.position.y = this.wipeout > 0 ? -0.3 : Math.sin(time * 7 + this.index) * 0.02;
+    this.rider.position.y = this.rider.userData.base + (this.wipeout > 0 ? -0.3 : Math.sin(time * 7 + this.index) * 0.02);
     const wh = ocean.height(this.pos.x, this.pos.z);
     this.shadow.position.set(this.pos.x, wh + 0.08, this.pos.z);
     this.shadow.rotation.z = -this.yaw;
@@ -393,6 +565,20 @@ export class Jetski {
   }
 }
 
+let _blob = null;
+function blobTexture() {
+  if (_blob) return _blob;
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const x = c.getContext('2d');
+  const g = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, 'rgba(255,255,255,1)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g;
+  x.fillRect(0, 0, 64, 64);
+  _blob = new THREE.CanvasTexture(c);
+  return _blob;
+}
 const _tmpF = new THREE.Vector3();
 const _tmpR = new THREE.Vector3();
 const _rampDir = new THREE.Vector3();

@@ -5,6 +5,11 @@ import { Track, buildWorld, createPowerupBoxes } from './world.js';
 import { Jetski, TRICKS } from './jetski.js';
 import { Particles, Rain, Shockwaves } from './effects.js';
 import { Sound } from './audio.js';
+import { loadTexture, loadModel, loadHDR, horizonColor } from './assets.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 
 const $ = (id) => document.getElementById(id);
 const POWERUPS = {
@@ -29,12 +34,33 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPrefere
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const pmrem = new THREE.PMREMGenerator(renderer);
+let composer = null, renderPass = null, bloomPass = null;
 function applyGfx() {
-  renderer.setPixelRatio(save.gfx === 'high' ? Math.min(window.devicePixelRatio, 2) : Math.min(window.devicePixelRatio, 1));
+  const high = save.gfx === 'high';
+  const ext = renderer.extensions;
+  S.canPost = renderer.capabilities.isWebGL2 && (ext.has('EXT_color_buffer_half_float') || ext.has('EXT_color_buffer_float'));
+  renderer.setPixelRatio(high ? Math.min(window.devicePixelRatio, 1.75) : Math.min(window.devicePixelRatio, 1));
   renderer.setSize(window.innerWidth, window.innerHeight, false);
+  renderer.shadowMap.enabled = high;
+  if (high && S.canPost) {
+    if (!composer) {
+      const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+      composer = new EffectComposer(renderer, rt);
+      renderPass = new RenderPass(new THREE.Scene(), camera);
+      bloomPass = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.22, 0.35, 2.2);
+      composer.addPass(renderPass);
+      composer.addPass(bloomPass);
+      composer.addPass(new OutputPass());
+    }
+    composer.setPixelRatio(renderer.getPixelRatio());
+    composer.setSize(window.innerWidth, window.innerHeight);
+    bloomPass.resolution.set(window.innerWidth / 2, window.innerHeight / 2);
+  }
+  if (S.scene) S.scene.traverse((o) => { if (o.material && o.material.needsUpdate !== undefined) o.material.needsUpdate = true; });
 }
-applyGfx();
-
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.3, 3000);
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
@@ -77,46 +103,100 @@ const S = {
   hemi: null,
 };
 window.__game = S;
+S.renderer = renderer;
 
+// geteilte (gecachte) Ressourcen nicht freigeben
+const keep = new Set();
+function protect(obj) {
+  if (!obj) return;
+  if (obj.isTexture) { keep.add(obj); return; }
+  obj.traverse((o) => {
+    if (o.geometry) keep.add(o.geometry);
+    const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+    mats.forEach((m) => { keep.add(m); for (const k in m) if (m[k] && m[k].isTexture) keep.add(m[k]); });
+  });
+}
 function disposeScene(scene) {
   scene.traverse((o) => {
-    if (o.geometry) o.geometry.dispose();
+    if (o.geometry && !keep.has(o.geometry)) o.geometry.dispose();
     if (o.material) {
       const mats = Array.isArray(o.material) ? o.material : [o.material];
       mats.forEach((m) => {
-        for (const k in m) if (m[k] && m[k].isTexture) m[k].dispose();
-        if (m.uniforms) for (const k in m.uniforms) if (m.uniforms[k].value && m.uniforms[k].value.isTexture) m.uniforms[k].value.dispose();
+        if (keep.has(m)) return;
+        for (const k in m) if (m[k] && m[k].isTexture && !keep.has(m[k])) m[k].dispose();
+        if (m.uniforms) for (const k in m.uniforms) { const v = m.uniforms[k].value; if (v && v.isTexture && !keep.has(v)) v.dispose(); }
         m.dispose();
       });
     }
   });
 }
 
-function loadLevel(i) {
-  if (S.scene) disposeScene(S.scene);
+const MODELS = ['island_tree_01', 'island_tree_02', 'island_tree_03', 'mountainside', 'lateral_sea_marker', 'dutch_ship_medium'];
+const envCache = {};
+async function loadAssets(level) {
+  const [sky, envHdr, waterNormal, foam, sand, grass, rock, ...models] = await Promise.all([
+    loadTexture(`sky/${level.skyKey}.jpg`, { srgb: true, repeat: false }),
+    loadHDR(`sky/${level.skyKey}_env.hdr`),
+    loadTexture('tex/water_normal.png'),
+    loadTexture('tex/foam.jpg'),
+    loadTexture('tex/sand_diff.jpg', { srgb: true }),
+    loadTexture('tex/grass_diff.jpg', { srgb: true }),
+    loadTexture('tex/rock_diff.jpg', { srgb: true }),
+    ...MODELS.map((m) => loadModel(m).catch(() => null)),
+  ]);
+  sky.generateMipmaps = false;
+  sky.minFilter = THREE.LinearFilter;
+  sky.wrapS = THREE.RepeatWrapping;
+  if (!envCache[level.skyKey]) {
+    envCache[level.skyKey] = pmrem.fromEquirectangular(envHdr).texture;
+    keep.add(envCache[level.skyKey]);
+  }
+  [sky, waterNormal, foam, sand, grass, rock].forEach(protect);
+  const m = {};
+  MODELS.forEach((n, i) => { if (models[i]) { m[n] = models[i]; protect(models[i]); } });
+  return { sky, skyScale: level.skyScale, horizon: horizonColor(sky, level.skyScale), env: envCache[level.skyKey], waterNormal, foam, sand, grass, rock, models: m };
+}
+
+async function loadLevel(i) {
   const level = LEVELS[i];
+  $('loading').classList.remove('hidden');
+  const assets = await loadAssets(level);
+  if (S.scene) disposeScene(S.scene);
   S.levelIndex = i;
   S.level = level;
+  S.assets = assets;
   const scene = new THREE.Scene();
   S.scene = scene;
-  scene.fog = new THREE.FogExp2(level.sky.horizon, level.fog);
-  scene.background = new THREE.Color(level.sky.horizon);
+  scene.fog = new THREE.FogExp2(assets.horizon, level.fog);
+  scene.background = assets.horizon.clone();
+  scene.environment = assets.env;
+  scene.environmentIntensity = level.envIntensity ?? 1;
+  renderer.toneMappingExposure = level.exposure ?? 1;
+  if (renderPass) renderPass.scene = scene;
 
-  S.sky = createSky(level);
+  S.sky = createSky(level, assets);
   scene.add(S.sky);
-  S.ocean = new Ocean(level);
+  S.ocean = new Ocean(level, assets);
   scene.add(S.ocean.mesh);
 
-  const hemi = new THREE.HemisphereLight(level.ambient.sky, level.ambient.ground, level.ambient.intensity);
+  // Blitz-Aufhellung (normal aus)
+  const hemi = new THREE.HemisphereLight('#c8d4ff', '#203040', 0);
   scene.add(hemi);
   S.hemi = hemi;
   const sun = new THREE.DirectionalLight(level.sun.color, level.sun.intensity);
-  sun.position.set(...level.sun.dir).multiplyScalar(100);
-  scene.add(sun);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  const sc = sun.shadow.camera;
+  sc.left = sc.bottom = -70; sc.right = sc.top = 70; sc.near = 1; sc.far = 400;
+  sun.shadow.bias = -0.0004;
+  sun.shadow.normalBias = 0.05;
+  scene.add(sun, sun.target);
   S.sunLight = sun;
+  S.sunDir = new THREE.Vector3(...level.sun.dir).normalize();
 
   S.track = new Track(level);
-  S.world = buildWorld(scene, level, S.track);
+  S.world = buildWorld(scene, level, S.track, assets);
+  S.ocean.setIslands(S.world.colliders);
   S.boxes = createPowerupBoxes(scene, level, S.track);
   S.particles = new Particles(scene);
   S.particles.material.uniforms.uTint.value.set(level.spray || '#ffffff');
@@ -134,6 +214,7 @@ function loadLevel(i) {
   }
   S.player = S.racers[0];
   resetRace();
+  $('loading').classList.add('hidden');
 }
 
 function resetRace() {
@@ -254,7 +335,7 @@ function useItem(r) {
     S.shock.spawn(r.pos, '#5ac8fa');
     for (const o of S.racers) {
       if (o === r || o.finished) continue;
-      if (o.pos.distanceTo(r.pos) < 38) {
+      if (o.pos.distanceTo(r.pos) < 28) {
         if (o.shield > 0) continue;
         o.crash();
         o.vel.y = Math.max(o.vel.y, 5);
@@ -298,7 +379,7 @@ function aiInput(r) {
     r.aiItemDelay -= 1 / 60;
     if (r.aiItemDelay <= 0) {
       if (r.powerup === 'welle') {
-        if (S.racers.some((o) => o !== r && o.pos.distanceTo(r.pos) < 25)) useItem(r);
+        if (S.racers.some((o) => o !== r && o.pos.distanceTo(r.pos) < 18) && Math.random() < 0.02) useItem(r);
       } else if (r.powerup === 'sprung') {
         if (Math.abs(diff) < 0.1 && speed > 18) useItem(r);
       } else useItem(r);
@@ -344,6 +425,9 @@ function updateRacers(dt) {
     else if (r.isPlayer && S.mode === 'race' && !r.finished && !S.autopilot) input = playerInput();
     else input = aiInput(r);
     r.skill = r.isPlayer && S.mode === 'race' && !r.finished ? 1 : r.baseSkill * (r.skillAdj || 1);
+    // ausserhalb der Fahrrinne: starker Wasserwiderstand (kein Abkuerzen)
+    const edge = t.width * 0.5 + 3;
+    input.offCourse = Math.max(0, Math.min(1, ((r.trackDist ?? 0) - edge) / 6));
     r.update(dt, S.ocean, S.world.ramps, input);
 
     // Inseln
@@ -365,6 +449,7 @@ function updateRacers(dt) {
     }
     // Fortschritt
     const near = t.nearest(r.pos.x, r.pos.z, r.trackIndex, 30);
+    r.trackDist = near.dist;
     const prev = r.trackIndex;
     r.trackIndex = near.index;
     if (near.index > t.N * 0.4 && near.index < t.N * 0.6) r.halfway = true;
@@ -378,9 +463,9 @@ function updateRacers(dt) {
       }
     }
     // Abseits der Strecke -> zurücksetzen
-    if (near.dist > t.width * 2.6) r.offTrack += dt; else r.offTrack = 0;
+    if (near.dist > t.width * 1.6) r.offTrack += dt; else r.offTrack = 0;
     if (r.offTrack > (r.isPlayer ? 4 : 2.5)) respawn(r);
-    if (r.isPlayer) $('warn').classList.toggle('hidden', !(near.dist > t.width * 1.4 && S.mode === 'race'));
+    if (r.isPlayer) $('warn').classList.toggle('hidden', !(near.dist > t.width * 0.5 + 3 && S.mode === 'race'));
     // Kisten
     for (const b of S.boxes) {
       if (!b.active) continue;
@@ -388,7 +473,7 @@ function updateRacers(dt) {
         b.active = false;
         b.mesh.visible = false;
         b.timer = 5;
-        r.score += 50;
+        if (!r.finished) r.score += 50;
         if (!r.powerup) {
           const opts = Object.keys(POWERUPS);
           // hinten liegende bekommen eher Turbo
@@ -482,7 +567,7 @@ function emitSpray(r, dt) {
   for (let k = 0; k < n; k++) {
     // Heckfontaene (Jet-Strahl)
     S.particles.emit(r.pos.x - _f.x * 1.8 + (Math.random() - 0.5) * 0.4, r.pos.y + 0.1, r.pos.z - _f.z * 1.8 + (Math.random() - 0.5) * 0.4,
-      -_f.x * sp * 0.3 + (Math.random() - 0.5) * 2, 3 + sp * 0.18 + Math.random() * 2, -_f.z * sp * 0.3 + (Math.random() - 0.5) * 2, 0.7, 0.5 + Math.random() * 0.4, 0, 1.5);
+      -_f.x * sp * 0.25 + (Math.random() - 0.5) * 1.5, 2.5 + sp * 0.15 + Math.random() * 1.5, -_f.z * sp * 0.25 + (Math.random() - 0.5) * 1.5, 0.6, 0.3 + Math.random() * 0.25, 0, 0.9);
   }
   // Bugspritzer seitlich
   if (Math.random() < rate) {
@@ -635,7 +720,7 @@ function buildMenu() {
     c.addEventListener('click', () => {
       if (locked) return;
       sound.init();
-      if (S.levelIndex !== i) { loadLevel(i); computeMinimap(); }
+      if (S.levelIndex !== i) { S.levelIndex = i; buildMenu(); loadLevel(i).then(() => { computeMinimap(); resetRace(); }); return; }
       buildMenu();
     });
     wrap.appendChild(c);
@@ -733,7 +818,7 @@ function showResults() {
 }
 $('againBtn').onclick = startRace;
 $('menuBtn').onclick = showMenu;
-$('nextBtn').onclick = () => { loadLevel(S.levelIndex + 1); computeMinimap(); startRace(); };
+$('nextBtn').onclick = async () => { $('results').classList.add('hidden'); await loadLevel(S.levelIndex + 1); computeMinimap(); startRace(); };
 
 // ---------- Hauptschleife ----------
 const clock = new THREE.Clock();
@@ -741,7 +826,24 @@ let acc = 0;
 const STEP = 1 / 60;
 function frame() {
   requestAnimationFrame(frame);
-  let dt = Math.min(0.1, clock.getDelta());
+  const rawDt = clock.getDelta();
+  let dt = Math.min(0.1, rawDt);
+  if (S.mode === 'race' && save.gfx === 'high' && !save.autoGfx && !window.__noAutoGfx) {
+    S.perfT = (S.perfT || 0) + rawDt;
+    S.perfN = (S.perfN || 0) + 1;
+    if (S.perfT > 5) {
+      if (S.perfT / S.perfN > 0.042) {
+        save.gfx = 'fast';
+        save.autoGfx = true;
+        persist();
+        applyGfx();
+        toast('Grafik: Schnell', 'automatisch für flüssiges Spiel');
+      }
+      S.perfT = S.perfN = 0;
+      save.autoGfx = true;
+      persist();
+    }
+  }
   if (S.mode === 'loading' || !S.scene) return;
   const paused = S.mode === 'paused';
   if (!paused) {
@@ -755,7 +857,8 @@ function frame() {
     if (steps === 5) acc = 0;
     stepVisual(dt);
   }
-  renderer.render(S.scene, camera);
+  if (composer && save.gfx === 'high' && S.canPost) composer.render();
+  else renderer.render(S.scene, camera);
 }
 
 function step(dt) {
@@ -800,17 +903,27 @@ function stepVisual(dt) {
   for (const r of S.racers) r.syncVisual(S.ocean, S.time);
   updateCamera(dt);
   S.sky.position.copy(camera.position);
-  S.sky.material.uniforms.uTime.value = S.time;
   // Bojen schaukeln
-  const bm = S.world.buoyMesh;
   S.world.buoys.forEach((b, i) => {
     const h = S.ocean.height(b.x, b.z);
     _q.setFromEuler(new THREE.Euler(Math.sin(S.time * 1.3 + i) * 0.12, 0, Math.cos(S.time * 1.1 + i) * 0.12));
-    _p.set(b.x, h - 0.4, b.z);
+    _p.set(b.x, h - 0.15, b.z);
     _m.compose(_p, _q, _s);
-    bm.setMatrixAt(i, _m);
+    b.mesh.setMatrixAt(b.i, _m);
   });
-  bm.instanceMatrix.needsUpdate = true;
+  S.world.buoyMeshes.forEach((m) => (m.instanceMatrix.needsUpdate = true));
+  for (const mk of S.world.markers) {
+    mk.obj.position.set(mk.x, S.ocean.height(mk.x, mk.z) - 1.2, mk.z);
+    mk.obj.rotation.set(Math.sin(S.time * 0.9 + mk.x) * 0.08, mk.x, Math.cos(S.time * 0.7 + mk.z) * 0.08);
+  }
+  for (const sh of S.world.ships) {
+    sh.obj.position.y = S.ocean.height(sh.x, sh.z) * 0.6 - 0.6;
+    sh.obj.rotation.set(Math.sin(S.time * 0.5 + sh.x) * 0.03, sh.rot, Math.cos(S.time * 0.4) * 0.04);
+  }
+  // Schatten-Kamera folgt dem Geschehen
+  const focus = S.mode === 'menu' ? S.racers[S.menuFollow ?? 1].pos : S.player.pos;
+  S.sunLight.target.position.copy(focus);
+  S.sunLight.position.copy(focus).addScaledVector(S.sunDir, 200);
   for (const b of S.boxes) {
     if (!b.active) continue;
     b.mesh.rotation.y += dt * 1.6;
@@ -832,7 +945,7 @@ function stepVisual(dt) {
     S.flash = Math.max(0, S.flash - dt * 2.5);
     const f = S.flash * (0.6 + 0.4 * Math.sin(S.time * 60));
     S.sky.material.uniforms.uFlash.value = f;
-    S.hemi.intensity = S.level.ambient.intensity + f * 2.5;
+    S.hemi.intensity = f * 3;
   }
   if (S.mode === 'race' || S.mode === 'countdown' || S.mode === 'finished') {
     updateHud(dt);
@@ -843,14 +956,19 @@ function stepVisual(dt) {
 }
 
 // ---------- Start ----------
-function boot() {
-  loadLevel(Math.min(save.unlocked - 1, 0));
+async function boot() {
+  applyGfx();
+  try {
+    await loadLevel(0);
+  } catch (e) {
+    $('loading').textContent = 'Fehler beim Laden: ' + (e && e.message ? e.message : e);
+    return;
+  }
   computeMinimap();
   showMenu();
-  $('loading').classList.add('hidden');
   clock.getDelta();
   frame();
 }
 // Test-/Vorschau-Schnittstelle
-window.__api = { camera, simulate: (sec) => { for (let i = 0; i < sec * 60; i++) step(STEP); stepVisual(STEP); }, unlockAll: () => { save.unlocked = LEVELS.length; buildMenu(); }, loadLevel: (i) => { loadLevel(i); computeMinimap(); buildMenu(); }, startRace, showMenu, trick, useItem, LEVELS };
+window.__api = { camera, simulate: (sec) => { for (let i = 0; i < sec * 60; i++) step(STEP); stepVisual(STEP); }, unlockAll: () => { save.unlocked = LEVELS.length; buildMenu(); }, loadLevel: async (i) => { await loadLevel(i); computeMinimap(); buildMenu(); }, startRace, showMenu, trick, useItem, LEVELS };
 boot();
